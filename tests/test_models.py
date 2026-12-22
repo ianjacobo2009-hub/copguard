@@ -66,3 +66,61 @@ def test_put_call_parity():
 def test_stress_moves_are_against_position(trm):
     for row in stress_tests(trm.rates, 1000, 4000, "receivable"):
         assert row.move <= 0
+
+
+# ---- 2.1.0 fixes
+def test_scenarios_follow_the_signals_and_add_up(trm):
+    from copguard.models import outlook, fit_garch, carry_analysis
+    g = fit_garch(trm.log_returns)
+    car = carry_analysis(trm.last, 30, 12.5, 4.13, 100000)
+    o = outlook(trm.rates, g, car, 30)
+    probs = [p for _, _, p, _ in o.scenarios]
+    assert abs(sum(probs) - 1) < 1e-9
+    # The old version split at the simulation's own 20th/80th percentiles, so it always showed 20/60/20.
+    assert not all(abs(p - q) < 0.005 for p, q in zip(probs, (0.2, 0.6, 0.2)))
+
+
+def test_scenarios_start_from_the_trm_the_person_entered(trm):
+    a = run_analysis(trm, 100000, 30, 0.95, spot=trm.last * 1.2)
+    base = a.outlook.scenarios[1][1]
+    assert abs(base / (trm.last * 1.2) - 1) < 0.02
+
+
+def test_hedged_var_counts_the_forward_points(trm):
+    a = run_analysis(trm, 100000, 30, 0.95, "receivable", col_rate=12.5, us_rate=4.13)
+    b = run_analysis(trm, 100000, 30, 0.95, "payable", col_rate=12.5, us_rate=4.13)
+    # Same simulated paths; a receivable earns the forward points and a payable pays them.
+    assert a.hedge.forward_pickup_cop > 0 > b.hedge.forward_pickup_cop
+    unhedged_part = np.quantile(a.risk.pnl * (1 - a.hedge.ratio), 0.05)
+    assert a.hedge.var_hedged < -unhedged_part
+
+
+def test_formats_are_colombian():
+    from copguard.fmt import cop, trm as f
+    assert f(3405.82) == "3.405,82" and f(3426.4, 0) == "3.426"
+    assert cop(-23738523.4) == "-$23.738.523"
+
+
+def test_local_summary_in_both_languages(trm):
+    from copguard.summary import local_summary
+    a = run_analysis(trm, 100000, 30, 0.95)
+    en, es = local_summary(a, "en"), local_summary(a, "es")
+    assert "VaR" in en and "VaR" in es and en != es
+
+
+def test_email_html_renders(trm):
+    from copguard.report import email_html, markdown
+    a = run_analysis(trm, 100000, 30, 0.95)
+    h = email_html(a, "Line one\nLine two", "es", "nota")
+    assert "<table" in h and "Line two" in h and "Escenarios" in h
+    assert "## Summary" in markdown(a, "hello")
+
+
+def test_old_default_rates_are_replaced(tmp_path, monkeypatch):
+    import json
+    import copguard.data as d
+    monkeypatch.setattr(d, "SETTINGS_FILE", tmp_path / "settings.json")
+    (tmp_path / "settings.json").write_text(json.dumps({"col_rate": 9.25, "us_rate": 3.75}))
+    assert d.load_settings()["col_rate"] == d.DEFAULT_SETTINGS["col_rate"]
+    (tmp_path / "settings.json").write_text(json.dumps({"col_rate": 10.0, "us_rate": 3.75}))
+    assert d.load_settings()["col_rate"] == 10.0

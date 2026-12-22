@@ -18,7 +18,7 @@ import requests
 TRM_URL = "https://www.datos.gov.co/resource/32sa-8pi3.json"
 CACHE_DIR = Path(os.environ.get("COPGUARD_HOME", Path.home() / ".copguard"))
 CACHE_FILE = CACHE_DIR / "trm_history.csv"
-HEADERS = {"User-Agent": "COPGuard/1.0 (desktop risk app)"}
+HEADERS = {"User-Agent": "COPGuard/2.1 (desktop risk app)"}
 
 
 @dataclass
@@ -82,21 +82,35 @@ def _clean(s: pd.Series) -> pd.Series:
     return s
 
 
+def _read_cache() -> pd.Series | None:
+    try:
+        return _clean(pd.read_csv(CACHE_FILE, index_col=0, parse_dates=True).iloc[:, 0])
+    except Exception:
+        return None
+
+
 def load_trm(refresh: bool = True) -> TRMSeries:
-    """Returns the TRM history. Downloads it if possible, otherwise falls back to the local cache."""
+    """Returns the TRM history. Downloads what's new if possible, otherwise falls back to the local cache.
+
+    With a cache, only the last few weeks are downloaded and merged in (the full 20 years only the first time),
+    so opening the app is quick even on a slow connection."""
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cached = _read_cache() if CACHE_FILE.exists() else None
     if refresh:
         try:
-            s = _download()
+            if cached is not None and len(cached) > 1000:
+                since = (cached.index[-1] - timedelta(days=21)).strftime("%Y-%m-%d")
+                fresh = _download(since)
+                s = _clean(pd.concat([cached[cached.index < fresh.index[0]], fresh]))
+            else:
+                s = _download()
             s.to_csv(CACHE_FILE, header=True)
             return TRMSeries(s, "datos.gov.co (Superintendencia Financiera)", datetime.now())
         except Exception:
-            if not CACHE_FILE.exists():
+            if cached is None:
                 raise
-    if CACHE_FILE.exists():
-        s = pd.read_csv(CACHE_FILE, index_col=0, parse_dates=True).iloc[:, 0]
-        updated = datetime.fromtimestamp(CACHE_FILE.stat().st_mtime)
-        return TRMSeries(_clean(s), "local cache (offline)", updated)
+    if cached is not None:
+        return TRMSeries(cached, "local cache (offline)", datetime.fromtimestamp(CACHE_FILE.stat().st_mtime))
     raise RuntimeError("No TRM data: no internet connection and no local cache yet")
 
 
@@ -115,14 +129,23 @@ def synthetic_trm(days: int = 4000, seed: int = 7) -> TRMSeries:
 
 
 SETTINGS_FILE = CACHE_DIR / "settings.json"
-DEFAULT_SETTINGS = {"col_rate": 9.25, "us_rate": 3.75}
+# Policy rates as of RATES_AS_OF: Banco de la República raised to 12.50% on 18 Dec 2026; the Fed's target range is
+# 4.00-4.25% since 10 Dec 2026 (the midpoint is used). People can change both under Settings.
+RATES_AS_OF = "2026-12-22"
+DEFAULT_SETTINGS = {"col_rate": 12.50, "us_rate": 4.13, "rates_as_of": RATES_AS_OF, "lang": "en"}
+OLD_DEFAULTS = {"col_rate": 9.25, "us_rate": 3.75}        # shipped with version 1.0 and 2.0
 
 
 def load_settings() -> dict:
     try:
-        return {**DEFAULT_SETTINGS, **json.loads(SETTINGS_FILE.read_text())}
+        saved = json.loads(SETTINGS_FILE.read_text())
     except Exception:
         return dict(DEFAULT_SETTINGS)
+    # Version 1.0 saved the old default rates as soon as the dialog was opened. Keep rates the person actually
+    # typed, but replace untouched old defaults with the current ones.
+    if "rates_as_of" not in saved and all(saved.get(k) == v for k, v in OLD_DEFAULTS.items()):
+        saved = {k: v for k, v in saved.items() if k not in OLD_DEFAULTS}
+    return {**DEFAULT_SETTINGS, **saved}
 
 
 def save_settings(values: dict) -> None:

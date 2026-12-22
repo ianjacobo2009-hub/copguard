@@ -11,6 +11,8 @@ import numpy as np
 from scipy.optimize import minimize
 from scipy.stats import norm
 
+from .fmt import trm as fmt_trm
+
 TRADING_DAYS = 252
 
 
@@ -146,7 +148,10 @@ class Regime:
     note: str
 
 
-def detect_regime(returns: np.ndarray, g: Garch) -> Regime:
+def detect_regime(returns: np.ndarray, g: Garch, window: int = 2520) -> Regime:
+    """Ranks the last 90 days' volatility against every 90-day stretch of the last ~10 years, the same window the
+    GARCH model is fitted on, so the regime and the long-run volatility it is shown next to agree."""
+    returns = returns[-window:]
     vol_90 = float(np.std(returns[-90:]) * np.sqrt(TRADING_DAYS))
     hist = np.array([np.std(returns[i - 90:i]) for i in range(90, len(returns), 5)]) * np.sqrt(TRADING_DAYS)
     score = int(round(100 * (hist < vol_90).mean())) if len(hist) else 50
@@ -210,19 +215,19 @@ def hedge_plan(exposure_usd, spot, risk: RiskResult, regime: Regime, carry: Carr
     base = {0.99: 0.8, 0.95: 0.65, 0.90: 0.5}.get(round(confidence, 2), 0.65)
     ratio = float(np.clip(base * regime.hedge_multiplier, 0.25, 1.0))
     sign = 1 if side == "receivable" else -1
-    hedged_pnl = risk.pnl * (1 - ratio)   # a forward fixes the hedged part
+    # Locking a forward gives the hedged amount at F instead of S: a receivable earns the forward points,
+    # a payable pays them. That result is the same on every path, so it shifts the whole hedged distribution.
+    fwd_pickup = sign * exposure_usd * ratio * carry.forward_points
+    hedged_pnl = risk.pnl * (1 - ratio) + fwd_pickup
     q = np.quantile(hedged_pnl, 1 - confidence)
     var_h = max(0.0, -q)
-    # Locking a forward gives the hedged amount at F instead of S: a receivable earns the forward points,
-    # a payable pays them.
-    fwd_pickup = sign * exposure_usd * ratio * carry.forward_points
     vol = float(np.sqrt(g.forecast_var(days).mean() * TRADING_DAYS))
     put = garman_kohlhagen(spot, spot, days, vol, carry.col_rate, carry.us_rate, call=(side == "payable"))
     put_cost = put * exposure_usd * ratio
     who = "receive" if side == "receivable" else "pay"
     exp = (f"Hedge about {ratio:.0%} of the exposure. You {who} dollars, so a "
            f"{'falling' if side == 'receivable' else 'rising'} TRM is the risk. A forward locks "
-           f"{carry.forward:,.2f} for the hedged part; an at-the-money "
+           f"{fmt_trm(carry.forward)} for the hedged part; an at-the-money "
            f"{'USD put' if side == 'receivable' else 'USD call'} keeps the upside for an upfront premium. "
            f"Regime: {regime.name.lower()} (×{regime.hedge_multiplier}).")
     return Hedge(ratio, fwd_pickup, risk.var, var_h, put_cost, exp)
@@ -284,6 +289,7 @@ class Signal:
     name: str
     score: int        # -2 (TRM down / peso up) ... +2 (TRM up / peso down)
     detail: str
+    detail_es: str = ""
 
 
 @dataclass
@@ -295,34 +301,43 @@ class Outlook:
     scenarios: list         # (name, trm, probability, change); probabilities add up to 1
 
 
-def outlook(rates, g: Garch, carry: Carry, days: int, n_paths: int = 10000, seed: int = 7) -> Outlook:
+def outlook(rates, g: Garch, carry: Carry, days: int, n_paths: int = 10000, seed: int = 7,
+            spot: float | None = None) -> Outlook:
+    """The signals read the official history; the scenarios start from `spot`, the TRM the analysis uses (the
+    official one unless the person typed their own), so every scenario TRM is consistent with the rest of the page."""
     v = rates.to_numpy()
     r = np.diff(np.log(v))
-    spot = v[-1]
+    spot = float(spot or v[-1])
     sig = []
 
     mom = v[-1] / v[-21] - 1 if len(v) > 21 else 0
     mom3 = v[-1] / v[-63] - 1 if len(v) > 63 else 0
     s = int(np.clip(np.sign(mom) + np.sign(mom3), -2, 2))
-    sig.append(Signal("Momentum", s, f"1-month {mom:+.2%}, 3-month {mom3:+.2%}. FX trends tend to persist for weeks."))
+    sig.append(Signal("Momentum", s, f"1-month {mom:+.2%}, 3-month {mom3:+.2%}. FX trends tend to persist for weeks.",
+                      f"1 mes {mom:+.2%}, 3 meses {mom3:+.2%}. Las tendencias cambiarias suelen durar semanas."))
 
     ma = v[-200:].mean()
     z = (spot - ma) / (np.std(v[-200:]) or 1)
     s = int(-np.clip(np.round(z), -2, 2))
-    sig.append(Signal("Mean reversion", s, f"TRM is {z:+.2f}σ from its 200-day average ({ma:,.0f}). Stretched moves tend to fade."))
+    sig.append(Signal("Mean reversion", s, f"TRM is {z:+.2f}σ from its 200-day average ({fmt_trm(ma, 0)}). Stretched moves tend to fade.",
+                      f"La TRM está a {z:+.2f}σ de su promedio de 200 días ({fmt_trm(ma, 0)}). Los excesos tienden a corregirse."))
 
     s = -2 if carry.differential > 4 else -1 if carry.differential > 2 else 0
     sig.append(Signal("Carry", s, f"Colombia {carry.col_rate:.2f}% vs US {carry.us_rate:.2f}% "
-                                  f"= {carry.differential:+.2f} pts. A wide gap attracts flows into pesos."))
+                                  f"= {carry.differential:+.2f} pts. A wide gap attracts flows into pesos.",
+                      f"Colombia {carry.col_rate:.2f}% frente a EE. UU. {carry.us_rate:.2f}% = {carry.differential:+.2f} pts. "
+                      "Un diferencial amplio atrae flujos hacia el peso."))
 
     ratio = np.sqrt(g.last_var) / np.sqrt(g.long_run_var)
     s = 1 if ratio > 1.2 else -1 if ratio < 0.85 else 0
     sig.append(Signal("Volatility regime", s, f"GARCH vol is {ratio:.2f}× its long-run level. "
-                                              "Stress usually comes with a weaker peso."))
+                                              "Stress usually comes with a weaker peso.",
+                      f"La volatilidad GARCH es {ratio:.2f}× su nivel de largo plazo. El estrés suele traer un peso más débil."))
 
     yr = v[-1] / v[-252] - 1 if len(v) > 252 else 0
     s = 1 if yr < -0.10 else -1 if yr > 0.10 else 0
-    sig.append(Signal("1-year valuation", s, f"TRM {yr:+.1%} over a year. Big moves tend to partly reverse."))
+    sig.append(Signal("1-year valuation", s, f"TRM {yr:+.1%} over a year. Big moves tend to partly reverse.",
+                      f"TRM {yr:+.1%} en un año. Los movimientos grandes tienden a revertirse en parte."))
 
     total = sum(x.score for x in sig)
     max_total = 2 * len(sig)
@@ -333,14 +348,15 @@ def outlook(rates, g: Garch, carry: Carry, days: int, n_paths: int = 10000, seed
     hv = np.sqrt(g.forecast_var(days).sum())
     drift = 0.25 * tilt * hv / days
     term = simulate_paths(g, spot, days, n_paths, seed=seed, drift=drift)
-    lo, hi = np.percentile(term, [20, 80])
-    p_bear = float((term < lo).mean()); p_bull = float((term > hi).mean())
-    scen = [
-        ("Peso strengthens (TRM low)", float(np.median(term[term < lo])), p_bear, float(np.median(term[term < lo]) / spot - 1)),
-        ("Base case", float(np.median(term[(term >= lo) & (term <= hi)])), 1 - p_bear - p_bull,
-         float(np.median(term[(term >= lo) & (term <= hi)]) / spot - 1)),
-        ("Peso weakens (TRM high)", float(np.median(term[term > hi])), p_bull, float(np.median(term[term > hi]) / spot - 1)),
-    ]
+    # Fixed bands half a horizon standard deviation either side of today's TRM. (Splitting at the simulation's own
+    # 20th and 80th percentiles would always give 20/60/20, whatever the signals say.)
+    lo, hi = spot * np.exp(-0.5 * hv), spot * np.exp(0.5 * hv)
+    parts = [("Peso strengthens (TRM low)", term < lo, lo), ("Base case", (term >= lo) & (term <= hi), spot),
+             ("Peso weakens (TRM high)", term > hi, hi)]
+    scen = []
+    for name, mask, fallback in parts:
+        mid = float(np.median(term[mask])) if mask.any() else float(fallback)
+        scen.append((name, mid, float(mask.mean()), mid / spot - 1))
     return Outlook(sig, direction, confidence, float(np.median(term) / spot - 1), scen)
 
 
@@ -364,10 +380,11 @@ class Analysis:
     data_source: str
     data_last_date: str
     n_obs: int
+    change_1d: float | None = None   # official TRM against the previous business day
 
 
 def run_analysis(trm, exposure_usd: float, days: int, confidence: float, side: str = "receivable",
-                 spot: float | None = None, col_rate: float = 9.25, us_rate: float = 3.75,
+                 spot: float | None = None, col_rate: float = 12.50, us_rate: float = 4.13,
                  n_paths: int = 10000, seed: int = 42) -> Analysis:
     rates = trm.rates
     r = np.diff(np.log(rates.to_numpy()))
@@ -379,7 +396,7 @@ def run_analysis(trm, exposure_usd: float, days: int, confidence: float, side: s
     car = carry_analysis(spot, days, col_rate, us_rate, exposure_usd)
     hed = hedge_plan(exposure_usd, spot, risk, reg, car, g, days, confidence, side)
     st = stress_tests(rates, exposure_usd, spot, side)
-    out = outlook(rates, g, car, days)
+    out = outlook(rates, g, car, days, spot=spot)
     fv = g.forecast_var(min(days, 10))
     bands = []
     cum = 0.0
@@ -389,4 +406,5 @@ def run_analysis(trm, exposure_usd: float, days: int, confidence: float, side: s
         bands.append((d, float(np.sqrt(v)), spot * np.exp(-1.96 * s), spot * np.exp(1.96 * s),
                       spot * np.exp(-2.576 * s), spot * np.exp(2.576 * s)))
     return Analysis(spot, exposure_usd, days, confidence, side, g, term, risk, reg, car, hed, st, out, bands,
-                    trm.source, str(trm.last_date), len(rates))
+                    trm.source, str(trm.last_date), len(rates),
+                    float(rates.iloc[-1] / rates.iloc[-2] - 1) if len(rates) > 1 else None)

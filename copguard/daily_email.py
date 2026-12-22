@@ -56,6 +56,12 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
+    # Until the repository secrets are added, skip with a visible warning instead of failing every weekday.
+    needed = ["COPGUARD_SUPABASE_URL", "SUPABASE_SECRET_KEY"] + ([] if args.dry_run else ["SMTP_USER", "SMTP_PASSWORD"])
+    missing = [k for k in needed if not os.environ.get(k)]
+    if missing:
+        print(f"::warning::Daily email skipped: missing repository secret(s) {', '.join(missing)}")
+        return 0
     today = date.today()
     subs = subscribers(today)
     print(f"{len(subs)} subscriber(s) to email")

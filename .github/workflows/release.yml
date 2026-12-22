@@ -1,8 +1,14 @@
 name: release
 # Push a tag like v1.0.0 and GitHub builds the Mac and Windows apps and attaches them to a release.
+# To rebuild an existing release, run this workflow by hand (Actions > release > Run workflow) with its tag.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and attach to, e.g. v2.1.0"
+        required: true
 permissions:
   contents: write
 jobs:
@@ -10,13 +16,17 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: macos-latest
+          # Intel runner: Apple Silicon runners were often unavailable (jobs never started), and the Intel build
+          # runs natively on Intel Macs and through Rosetta on Apple Silicon.
+          - os: macos-15-intel
             asset: COPGuard-macOS.zip
           - os: windows-latest
             asset: COPGuard-Windows.zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -31,4 +41,6 @@ jobs:
         run: Compress-Archive -Path "dist/COPGuard" -DestinationPath "${{ matrix.asset }}"
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
           files: ${{ matrix.asset }}
+          overwrite_files: true
